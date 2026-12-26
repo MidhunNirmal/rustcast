@@ -1,14 +1,77 @@
-/target
+# ==============================================================================
+# Rust / Cargo
+# ==============================================================================
+/target/
+**/target/
 **/*.rs.bk
+*.pdb
 Cargo.lock
-apps/rustcast-desktop/node_modules
-apps/rustcast-desktop/dist
-apps/rustcast-desktop/src-tauri/target
-apps/rustcast-desktop/src-tauri/gen
+
+# ==============================================================================
+# Tauri / Node / Frontend
+# ==============================================================================
+apps/rustcast-desktop/node_modules/
+apps/rustcast-desktop/dist/
+apps/rustcast-desktop/src-tauri/target/
+apps/rustcast-desktop/src-tauri/gen/
+**/node_modules/
+**/.vite/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*
+yarn-error.log*
+
+# ==============================================================================
+# Secrets, Cryptographic Keys & Runtime State (NEVER COMMIT)
+# ==============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.crt
+*.csr
+*.secret
+identity.json
+saved_devices.json
+audit.jsonl
+secrets.json
+credentials*.json
+*private_key*
+*id_rsa*
+*id_ed25519*
+
+# ==============================================================================
+# Captured Media, Raw Video Dumps & Logs
+# ==============================================================================
 *.mp4
+*.mkv
+*.webm
 *.h264
 *.h265
+*.hevc
 *.ivf
+*.raw
+*.yuv
+*.bgra
 *.log
-.env
+*.dmp
+*.stackdump
+
+# ==============================================================================
+# OS & IDE Files
+# ==============================================================================
 .DS_Store
+._*
+Thumbs.db
+ehthumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
