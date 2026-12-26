@@ -7,6 +7,7 @@ import type {
   AdaptiveThresholds,
   AuditEvent,
   DeviceInfoPayload,
+  DiscoveredPeer,
   FrameEventPayload,
   IncomingApprovalEvent,
   QualityPreset,
@@ -69,7 +70,9 @@ export default function App() {
   const [hostRunning, setHostRunning] = useState(false);
   const [hostAddr, setHostAddr] = useState<string | null>(null);
 
-  const [remoteAddr, setRemoteAddr] = useState("127.0.0.1:21118");
+  const [remoteAddr, setRemoteAddr] = useState("");
+  const [discoveredPeers, setDiscoveredPeers] = useState<DiscoveredPeer[]>([]);
+  const [signalServerInput, setSignalServerInput] = useState("");
   const [unattendedToken, setUnattendedToken] = useState("");
   const [session, setSession] = useState<SessionStatus | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -104,19 +107,29 @@ export default function App() {
   // Load initial state from Rust backend
   useEffect(() => {
     if (!isTauri()) return;
-    invoke<DeviceInfoPayload>("get_device_info")
-      .then((info) => {
-        setDeviceInfo(info);
-        setHostRunning(info.host_running);
-        setHostAddr(info.host_addr);
-        setStreamCfg(info.stream_config);
-        setThresholds(info.thresholds);
-        setUnattendedEnabled(info.unattended_enabled);
-      })
-      .catch(console.error);
+    const loadInfo = () =>
+      invoke<DeviceInfoPayload>("get_device_info")
+        .then((info) => {
+          setDeviceInfo(info);
+          setHostRunning(info.host_running);
+          setHostAddr(info.host_addr);
+          setStreamCfg(info.stream_config);
+          setThresholds(info.thresholds);
+          setUnattendedEnabled(info.unattended_enabled);
+          if (info.signaling_server) setSignalServerInput(info.signaling_server);
+        })
+        .catch(console.error);
+    loadInfo();
+    // Re-sync shortly after launch so auto-started Host status appears automatically
+    const initTimer = window.setTimeout(loadInfo, 1200);
 
+    invoke<DiscoveredPeer[]>("get_discovered_peers").then(setDiscoveredPeers).catch(() => {});
     invoke<SavedDevice[]>("get_saved_devices").then(setSavedDevices).catch(console.error);
     invoke<AuditEvent[]>("get_audit_log").then(setAuditEvents).catch(console.error);
+
+    const unlistenPeers = listen<DiscoveredPeer[]>("discovered-peers", (ev) => {
+      setDiscoveredPeers(ev.payload);
+    });
 
     const unlistenTel = listen<TelemetrySnapshot>("telemetry-update", (ev) => {
       setTelemetry(ev.payload);
@@ -151,6 +164,8 @@ export default function App() {
     });
 
     return () => {
+      window.clearTimeout(initTimer);
+      unlistenPeers.then((u) => u());
       unlistenTel.then((u) => u());
       unlistenInc.then((u) => u());
       unlistenFrame.then((u) => u());
@@ -516,12 +531,18 @@ export default function App() {
                   </span>
                 </div>
                 <div className="device-id-hero">{deviceInfo?.device_id ?? "--- --- ---"}</div>
+                <div className="metric-label" style={{ marginBottom: 10 }}>
+                  Wi-Fi Direct Address:{" "}
+                  <b style={{ color: "#eef2f8", fontFamily: "monospace", userSelect: "text" }}>
+                    {deviceInfo?.lan_ip ? `${deviceInfo.lan_ip}:${hostPort}` : "Detecting..."}
+                  </b>
+                </div>
                 <div className="row">
                   <button
                     className="btn"
                     onClick={() => {
                       if (deviceInfo) navigator.clipboard?.writeText(deviceInfo.device_id);
-                      setStatusMessage("Device ID copied to clipboard.");
+                      setStatusMessage("9-digit Device ID copied to clipboard.");
                     }}
                   >
                     Copy Device ID
@@ -534,19 +555,26 @@ export default function App() {
 
               <div className="card">
                 <div className="card-title">
-                  <span>Quick Connect</span>
-                  <span className="badge badge-blue">QUIC + UDP Datagrams</span>
+                  <span>Remote Desk (AnyDesk-Style Connect)</span>
+                  <span className="badge badge-blue">ID or Wi-Fi IP</span>
                 </div>
                 <div className="field">
-                  <label>Remote Host Address (IP:Port)</label>
+                  <label>Enter 9-Digit RustCast ID (e.g. 728-680-946) or IP Address</label>
                   <div className="row">
                     <input
                       className="input"
                       value={remoteAddr}
                       onChange={(e) => setRemoteAddr(e.target.value)}
-                      placeholder="192.168.1.50:21118"
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && remoteAddr.trim()) handleConnect();
+                      }}
+                      placeholder="728-680-946 or 192.168.x.x"
                     />
-                    <button className="btn btn-primary" onClick={() => handleConnect()}>
+                    <button
+                      className="btn btn-primary"
+                      onClick={() => handleConnect()}
+                      disabled={!remoteAddr.trim()}
+                    >
                       Connect
                     </button>
                   </div>
@@ -557,6 +585,55 @@ export default function App() {
                   {(streamCfg.target_bitrate_kbps / 1000).toFixed(1)} Mbps
                 </div>
               </div>
+            </div>
+
+            {/* Nearby Devices on Same Wi-Fi (Auto-Discovered like AnyDesk) */}
+            <div className="card">
+              <div className="card-title">
+                <span>Nearby Laptops on Same Wi-Fi (Auto-Discovered)</span>
+                <span className="badge badge-green">
+                  {discoveredPeers.length} Online
+                </span>
+              </div>
+              {discoveredPeers.length === 0 ? (
+                <p className="metric-label">
+                  Open <code>rustcast-desktop.exe</code> on another laptop connected to the same Wi-Fi — it will appear here automatically for 1-click remote control (no IP typing needed).
+                </p>
+              ) : (
+                <div className="grid-3">
+                  {discoveredPeers.map((peer) => (
+                    <div
+                      key={peer.device_id}
+                      style={{
+                        background: "var(--bg-input)",
+                        border: "1px solid var(--border-strong)",
+                        borderRadius: 8,
+                        padding: 12,
+                      }}
+                    >
+                      <div className="row" style={{ justifyContent: "space-between", marginBottom: 6 }}>
+                        <strong>{peer.device_name}</strong>
+                        <span className="badge badge-green">Wi-Fi LAN</span>
+                      </div>
+                      <div
+                        className="metric-label"
+                        style={{ fontFamily: "monospace", marginBottom: 10 }}
+                      >
+                        ID: <b style={{ color: "#fff" }}>{peer.device_id}</b>
+                        <br />
+                        {peer.address}
+                      </div>
+                      <button
+                        className="btn btn-primary"
+                        style={{ width: "100%" }}
+                        onClick={() => handleConnect(peer.device_id)}
+                      >
+                        Connect &amp; Control
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="card">
@@ -1273,6 +1350,38 @@ export default function App() {
                   <button className="btn btn-danger" onClick={() => applyUnattended(false)}>
                     Disable ({unattendedEnabled ? "Currently ON" : "Currently OFF"})
                   </button>
+                </div>
+
+                <div className="card-title">
+                  <span>Internet Signaling Server (Cross-Network 9-Digit IDs)</span>
+                </div>
+                <div className="field">
+                  <label>Self-Hosted rustcast-server Address (optional, e.g. my-vps.com:21115)</label>
+                  <div className="row">
+                    <input
+                      className="input"
+                      value={signalServerInput}
+                      onChange={(e) => setSignalServerInput(e.target.value)}
+                      placeholder="Leave empty for zero-config same Wi-Fi LAN"
+                    />
+                    <button
+                      className="btn btn-primary"
+                      onClick={async () => {
+                        if (!isTauri()) return;
+                        try {
+                          const msg = await invoke<string>("configure_signaling_server", {
+                            signalAddr: signalServerInput,
+                            stunAddr: null,
+                          });
+                          setStatusMessage(msg);
+                        } catch (e) {
+                          setStatusMessage(String(e));
+                        }
+                      }}
+                    >
+                      Save
+                    </button>
+                  </div>
                 </div>
 
                 <div className="card-title">

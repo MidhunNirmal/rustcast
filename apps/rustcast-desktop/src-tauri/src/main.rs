@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,6 +19,10 @@ use rustcast_core::{
 use rustcast_crypto::{AuditEvent, AuditLogger, DeviceIdentity, UnattendedAccessPolicy};
 use rustcast_protocol::{ControlMessage, InputEvent, MonitorInfo, StreamConfig};
 use rustcast_telemetry::{PerformanceMonitor, TelemetrySample, TelemetrySnapshot};
+use rustcast_transport::discovery::{
+    local_lan_ipv4, normalize_device_id, DiscoveredPeer, LanDiscovery,
+};
+use rustcast_transport::signaling_client;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
 use tokio::sync::oneshot;
@@ -30,6 +35,9 @@ struct AppState {
     thresholds: Mutex<AdaptiveThresholds>,
     unattended: Mutex<UnattendedAccessPolicy>,
     host: Mutex<Option<HostHandle>>,
+    host_announcing: Arc<AtomicBool>,
+    discovery: Mutex<Option<LanDiscovery>>,
+    signaling_server: Mutex<Option<String>>,
     viewer: Mutex<Option<ViewerHandle>>,
     pending_approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
     saved_devices_path: PathBuf,
@@ -39,10 +47,12 @@ struct AppState {
 struct DeviceInfoPayload {
     device_id: String,
     device_name: String,
+    lan_ip: Option<String>,
     monitors: Vec<MonitorInfo>,
     hardware_probe: HardwareProbeReport,
     host_running: bool,
     host_addr: Option<String>,
+    signaling_server: Option<String>,
     stream_config: StreamConfig,
     thresholds: AdaptiveThresholds,
     unattended_enabled: bool,
@@ -74,14 +84,58 @@ fn get_device_info(state: State<'_, Arc<AppState>>) -> DeviceInfoPayload {
     DeviceInfoPayload {
         device_id: state.identity.device_id().to_string(),
         device_name: state.identity.device_name.clone(),
+        lan_ip: local_lan_ipv4().map(|ip| ip.to_string()),
         monitors: enumerate_monitors(),
         hardware_probe: probe_system_codecs(),
         host_running: host_guard.is_some(),
         host_addr: host_guard.as_ref().map(|h| h.bound_addr.to_string()),
+        signaling_server: state.signaling_server.lock().clone(),
         stream_config: state.stream_config.lock().clone(),
         thresholds: state.thresholds.lock().clone(),
         unattended_enabled: state.unattended.lock().enabled,
     }
+}
+
+#[tauri::command]
+fn get_discovered_peers(state: State<'_, Arc<AppState>>) -> Vec<DiscoveredPeer> {
+    state
+        .discovery
+        .lock()
+        .as_ref()
+        .map(|d| d.peers())
+        .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn configure_signaling_server(
+    signal_addr: String,
+    stun_addr: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let trimmed = signal_addr.trim().to_string();
+    if trimmed.is_empty() {
+        *state.signaling_server.lock() = None;
+        return Ok("Cleared signaling server (LAN Wi-Fi mode only).".into());
+    }
+
+    let local_addrs = local_lan_ipv4()
+        .map(|ip| vec![format!("{ip}:21118")])
+        .unwrap_or_default();
+    let stun_sock = stun_addr.and_then(|s| s.parse::<SocketAddr>().ok());
+
+    let observed = signaling_client::register_device(
+        &trimmed,
+        stun_sock,
+        state.identity.device_id().to_string(),
+        state.identity.device_name.clone(),
+        state.identity.public_key_bytes(),
+        local_addrs,
+    )
+    .await
+    .map_err(|e| format!("Could not reach signaling server '{trimmed}': {e}"))?;
+
+    *state.signaling_server.lock() = Some(trimmed.clone());
+    Ok(format!("Connected to {trimmed} (observed: {observed})"))
 }
 
 #[tauri::command]
@@ -124,6 +178,7 @@ async fn start_host(
     let bound = handle.bound_addr.to_string();
     let mut pending_rx = std::mem::replace(&mut handle.pending_rx, tokio::sync::mpsc::channel(1).1);
     *state.host.lock() = Some(handle);
+    state.host_announcing.store(true, Ordering::SeqCst);
 
     // Forward incoming connection approval requests to the Tauri UI.
     let st = state.inner().clone();
@@ -147,6 +202,7 @@ async fn start_host(
 
 #[tauri::command]
 fn stop_host(state: State<'_, Arc<AppState>>) {
+    state.host_announcing.store(false, Ordering::SeqCst);
     if let Some(h) = state.host.lock().take() {
         h.stop();
     }
@@ -173,9 +229,8 @@ async fn connect_remote(
     app: AppHandle,
     state: State<'_, Arc<AppState>>,
 ) -> Result<SessionStatus, String> {
-    let addr: SocketAddr = remote_addr
-        .parse()
-        .map_err(|e: std::net::AddrParseError| format!("Invalid address '{remote_addr}': {e}"))?;
+    let raw_target = remote_addr.trim().to_string();
+    let addr: SocketAddr = resolve_target_address(&raw_target, &state).await?;
 
     let prefer_hardware_decode = state.stream_config.lock().hardware_accel;
     let mut handle = ViewerClient::connect(
@@ -356,6 +411,51 @@ fn delete_saved_device(device_id: String, state: State<'_, Arc<AppState>>) -> Ve
     list
 }
 
+async fn resolve_target_address(
+    target: &str,
+    state: &Arc<AppState>,
+) -> Result<SocketAddr, String> {
+    // 1. Direct IP:Port (e.g. "192.168.18.203:21118")
+    if let Ok(sock) = target.parse::<SocketAddr>() {
+        return Ok(sock);
+    }
+    // 2. Bare IPv4 address (e.g. "192.168.18.203" -> append default QUIC port 21118)
+    if let Ok(ip) = target.parse::<std::net::IpAddr>() {
+        return Ok(SocketAddr::new(ip, 21118));
+    }
+    // 3. Local 9-digit Device ID match (loopback test with own ID)
+    let norm = normalize_device_id(target);
+    if norm == normalize_device_id(state.identity.device_id()) {
+        return Ok("127.0.0.1:21118".parse().unwrap());
+    }
+    // 4. Wi-Fi LAN Auto-Discovery resolution (instant AnyDesk-style ID lookup on same Wi-Fi!)
+    if let Some(found) = state
+        .discovery
+        .lock()
+        .as_ref()
+        .and_then(|d| d.resolve_device_id(target))
+    {
+        return Ok(found);
+    }
+    // 5. Signaling Server lookup (for connecting across different Wi-Fi / internet networks!)
+    let sig_opt = state.signaling_server.lock().clone();
+    if let Some(sig_addr) = sig_opt {
+        if let Ok(peer) = signaling_client::lookup_peer(&sig_addr, target).await {
+            if peer.online {
+                if let Some(a) = peer.local_addrs.first().copied().or(peer.public_addr) {
+                    return Ok(a);
+                }
+            } else {
+                return Err(format!("Device '{target}' is currently offline on signaling server."));
+            }
+        }
+    }
+
+    Err(format!(
+        "Could not find device '{target}'. Make sure RustCast is open on the other laptop on the same Wi-Fi (or enter its IP like 192.168.x.x:21118, or configure a Signaling Server in Settings)."
+    ))
+}
+
 fn bgra_to_jpeg_scaled(
     bgra: &[u8],
     w: u32,
@@ -422,28 +522,101 @@ fn main() {
         thresholds: Mutex::new(AdaptiveThresholds::default()),
         unattended: Mutex::new(UnattendedAccessPolicy::disabled()),
         host: Mutex::new(None),
+        host_announcing: Arc::new(AtomicBool::new(false)),
+        discovery: Mutex::new(None),
+        signaling_server: Mutex::new(None),
         viewer: Mutex::new(None),
         pending_approvals: Mutex::new(HashMap::new()),
         saved_devices_path: data_dir.join("saved_devices.json"),
     });
 
+    let state_setup = app_state.clone();
     tauri::Builder::default()
         .manage(app_state)
         .setup(move |app| {
             let handle = app.handle().clone();
             let tel = telemetry.clone();
+            let st = state_setup.clone();
+
+            // 1. Auto-start Host Server (with mandatory explicit user approval popup) & Wi-Fi Discovery
+            //    just like AnyDesk so this laptop is immediately discoverable & reachable by 9-digit ID!
+            let handle_host = handle.clone();
+            let st_host = st.clone();
+            tauri::async_runtime::spawn(async move {
+                let disc = LanDiscovery::start(
+                    st_host.identity.device_id().to_string(),
+                    st_host.identity.device_name.clone(),
+                    21118,
+                    st_host.host_announcing.clone(),
+                );
+                *st_host.discovery.lock() = Some(disc);
+
+                let cfg = HostConfig {
+                    bind_addr: "0.0.0.0:21118".parse().unwrap(),
+                    stream_config: st_host.stream_config.lock().clone(),
+                    unattended_policy: st_host.unattended.lock().clone(),
+                    auto_approve_local_loopback: false,
+                    download_dir: default_data_dir().join("Downloads"),
+                    adaptive_thresholds: st_host.thresholds.lock().clone(),
+                };
+                if let Ok(mut host_handle) = HostServer::start(
+                    st_host.identity.clone(),
+                    cfg,
+                    st_host.telemetry.clone(),
+                    st_host.audit.clone(),
+                )
+                .await
+                {
+                    let mut pending_rx = std::mem::replace(
+                        &mut host_handle.pending_rx,
+                        tokio::sync::mpsc::channel(1).1,
+                    );
+                    *st_host.host.lock() = Some(host_handle);
+                    st_host.host_announcing.store(true, Ordering::SeqCst);
+
+                    while let Some(req) = pending_rx.recv().await {
+                        let ev = IncomingApprovalEvent {
+                            request_id: req.request_id.clone(),
+                            peer_device_id: req.peer_device_id,
+                            peer_device_name: req.peer_device_name,
+                            peer_addr: req.peer_addr,
+                        };
+                        st_host
+                            .pending_approvals
+                            .lock()
+                            .insert(req.request_id, req.responder);
+                        let _ = handle_host.emit("incoming-connection", ev);
+                    }
+                }
+            });
+
+            // 2. Periodic telemetry + Wi-Fi discovered peers stream to UI.
+            let st_poll = st.clone();
             tauri::async_runtime::spawn(async move {
                 let mut ticker = tokio::time::interval(Duration::from_millis(500));
+                let mut tick_count = 0u64;
                 loop {
                     ticker.tick().await;
                     let snap = tel.snapshot();
                     let _ = handle.emit("telemetry-update", snap);
+                    tick_count += 1;
+                    if tick_count % 3 == 0 {
+                        let peers = st_poll
+                            .discovery
+                            .lock()
+                            .as_ref()
+                            .map(|d| d.peers())
+                            .unwrap_or_default();
+                        let _ = handle.emit("discovered-peers", peers);
+                    }
                 }
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_device_info,
+            get_discovered_peers,
+            configure_signaling_server,
             start_host,
             stop_host,
             respond_connection_request,

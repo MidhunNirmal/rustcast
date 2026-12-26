@@ -68,13 +68,24 @@ export interface AdaptiveThresholds {
   renegotiation_timeout_ms: number;
 }
 
+export interface DiscoveredPeer {
+  device_id: string;
+  device_name: string;
+  address: string;
+  ip: string;
+  quic_port: number;
+  last_seen_secs_ago: number;
+}
+
 export interface DeviceInfoPayload {
   device_id: string;
   device_name: string;
+  lan_ip: string | null;
   monitors: MonitorInfo[];
   hardware_probe: HardwareProbeReport;
   host_running: boolean;
   host_addr: string | null;
+  signaling_server: string | null;
   stream_config: StreamConfig;
   thresholds: AdaptiveThresholds;
   unattended_enabled: boolean;

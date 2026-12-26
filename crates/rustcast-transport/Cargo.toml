@@ -15,5 +15,7 @@ rcgen.workspace = true
 socket2.workspace = true
 rand.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
