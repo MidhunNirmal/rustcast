@@ -9,6 +9,7 @@ pub mod congestion;
 pub mod discovery;
 pub mod quic;
 pub mod reassembly;
+pub mod relay;
 pub mod signaling_client;
 pub mod simulator;
 pub mod stun;
@@ -17,6 +18,7 @@ pub mod tcp_fallback;
 pub use congestion::{CongestionConfig, CongestionController, CongestionState};
 pub use discovery::{DiscoveredPeer, LanDiscovery, local_lan_ipv4, normalize_device_id};
 pub use reassembly::{FrameReassembler, ReassembledFrame};
+pub use relay::RelayTunnel;
 pub use simulator::{NetworkProfile, SimulatedNetwork};
 pub use stun::{StunResult, discover_public_addr, punch_udp_hole};
 

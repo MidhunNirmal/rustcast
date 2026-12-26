@@ -24,7 +24,9 @@ pub use adaptive::{
 };
 pub use decoder::{DecodedFrame, VideoDecoder};
 pub use encoder::{EncoderConfig, VideoEncoder};
-pub use probe::{HardwareProbeReport, probe_system_codecs};
+pub use probe::{
+    HardwareProbeReport, probe_system_codecs, refresh_system_codecs, resolve_ffmpeg_binary,
+};
 
 #[derive(Debug, Error)]
 pub enum CodecError {

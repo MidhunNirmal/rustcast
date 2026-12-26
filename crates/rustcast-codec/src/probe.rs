@@ -5,8 +5,9 @@
 //! by executing a real 1-frame test encode on the host GPU/CPU.
 
 use std::io::Write;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::RwLock;
 use std::time::Instant;
 
 use rustcast_protocol::{CodecCapability, HardwareAccel, VideoCodec};
@@ -48,11 +49,80 @@ impl HardwareProbeReport {
     }
 }
 
-static CACHED_PROBE: OnceLock<HardwareProbeReport> = OnceLock::new();
+static CACHED_PROBE: RwLock<Option<HardwareProbeReport>> = RwLock::new(None);
+
+/// Resolve the FFmpeg executable path across portable app directory, WinGet/Scoop/Choco
+/// locations, and system PATH so users never get stuck on PATH refresh issues.
+pub fn resolve_ffmpeg_binary() -> PathBuf {
+    let exe_name = if cfg!(target_os = "windows") {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+
+    // 1. Portable binary sitting right next to rustcast-desktop.exe
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let beside = dir.join(exe_name);
+            if beside.exists() {
+                return beside;
+            }
+            let in_bin = dir.join("bin").join(exe_name);
+            if in_bin.exists() {
+                return in_bin;
+            }
+        }
+    }
+
+    // 2. Common Windows package manager locations (WinGet, Scoop, Chocolatey, RustCast bin)
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local_app) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            for candidate in [
+                local_app.join("RustCast").join("bin").join("ffmpeg.exe"),
+                local_app
+                    .join("Microsoft")
+                    .join("WinGet")
+                    .join("Links")
+                    .join("ffmpeg.exe"),
+            ] {
+                if candidate.exists() {
+                    return candidate;
+                }
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            let scoop = profile.join("scoop").join("shims").join("ffmpeg.exe");
+            if scoop.exists() {
+                return scoop;
+            }
+        }
+        let choco = PathBuf::from(r"C:\ProgramData\chocolatey\bin\ffmpeg.exe");
+        if choco.exists() {
+            return choco;
+        }
+    }
+
+    PathBuf::from(exe_name)
+}
 
 /// Probe (and cache) actual available hardware & software encoders on this machine.
 pub fn probe_system_codecs() -> HardwareProbeReport {
-    CACHED_PROBE.get_or_init(run_live_probe).clone()
+    if let Ok(guard) = CACHED_PROBE.read() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+    }
+    refresh_system_codecs()
+}
+
+/// Force a fresh probe and update the cache (e.g., right after installing FFmpeg).
+pub fn refresh_system_codecs() -> HardwareProbeReport {
+    let report = run_live_probe();
+    if let Ok(mut guard) = CACHED_PROBE.write() {
+        *guard = Some(report.clone());
+    }
+    report
 }
 
 /// Force a fresh live probe (useful in benchmarks).
@@ -169,7 +239,7 @@ pub fn run_live_probe() -> HardwareProbeReport {
 }
 
 fn new_ffmpeg_cmd() -> Command {
-    let mut cmd = Command::new("ffmpeg");
+    let mut cmd = Command::new(resolve_ffmpeg_binary());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;

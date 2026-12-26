@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust Core Tests (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run core library unit tests
+        run: >
+          cargo test
+          -p rustcast-protocol
+          -p rustcast-crypto
+          -p rustcast-telemetry
+          -p rustcast-capture
+          -p rustcast-codec
+          -p rustcast-transport
+          -p rustcast-input
+      - name: Check server and benchmark crates
+        run: cargo check -p rustcast-server -p rustcast-bench -p rustcast-core
+
+  frontend:
+    name: Desktop UI TypeScript & Vite Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: apps/rustcast-desktop/package-lock.json
+      - name: Install dependencies and build UI
+        working-directory: apps/rustcast-desktop
+        run: |
+          npm ci
+          npm run build
+
+  windows-desktop:
+    name: Windows Desktop & Core Check
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build desktop frontend
+        working-directory: apps/rustcast-desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Run Rust unit tests on Windows
+        run: >
+          cargo test
+          -p rustcast-protocol
+          -p rustcast-crypto
+          -p rustcast-telemetry
+          -p rustcast-capture
+          -p rustcast-codec
+          -p rustcast-transport
+          -p rustcast-input
+      - name: Check Tauri desktop binary
+        run: cargo check -p rustcast-desktop

@@ -1,0 +1,74 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows Release Binaries
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Build desktop frontend
+        working-directory: apps/rustcast-desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Build release binaries
+        run: cargo build --release -p rustcast-desktop -p rustcast-server -p rustcast-bench
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          Copy-Item target\release\rustcast-desktop.exe release-artifacts\rustcast-desktop-windows-x64.exe
+          Copy-Item target\release\rustcast-server.exe release-artifacts\rustcast-server-windows-x64.exe
+          Copy-Item target\release\rustcast-bench.exe release-artifacts\rustcast-bench-windows-x64.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-binaries
+          path: release-artifacts/*
+
+  build-linux-server:
+    name: Build Linux Relay/Signaling Server
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build rustcast-server
+        run: cargo build --release -p rustcast-server
+      - name: Stage release artifacts
+        run: |
+          mkdir -p release-artifacts
+          cp target/release/rustcast-server release-artifacts/rustcast-server-linux-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-server
+          path: release-artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux-server]
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

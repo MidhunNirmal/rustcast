@@ -11,7 +11,9 @@ use std::time::Duration;
 use base64::Engine as _;
 use parking_lot::Mutex;
 use rustcast_capture::enumerate_monitors;
-use rustcast_codec::{probe_system_codecs, AdaptiveThresholds, HardwareProbeReport};
+use rustcast_codec::{
+    probe_system_codecs, refresh_system_codecs, AdaptiveThresholds, HardwareProbeReport,
+};
 use rustcast_core::{
     default_data_dir, HostConfig, HostHandle, HostServer, SavedDevice, SessionStatus,
     ViewerClient, ViewerConfig, ViewerHandle,
@@ -104,6 +106,48 @@ fn get_discovered_peers(state: State<'_, Arc<AppState>>) -> Vec<DiscoveredPeer> 
         .as_ref()
         .map(|d| d.peers())
         .unwrap_or_default()
+}
+
+#[tauri::command]
+async fn install_ffmpeg_winget() -> Result<HardwareProbeReport, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let status = tokio::task::spawn_blocking(|| {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("winget")
+                .args([
+                    "install",
+                    "--id",
+                    "Gyan.FFmpeg",
+                    "--accept-package-agreements",
+                    "--accept-source-agreements",
+                    "--silent",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Failed to invoke winget: {e}"))?;
+
+        if !status.success() {
+            return Err("winget installation did not complete cleanly. You can also place ffmpeg.exe next to rustcast-desktop.exe.".into());
+        }
+        let report = tokio::task::spawn_blocking(refresh_system_codecs)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(report);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("Automatic installer is supported on Windows; please install ffmpeg via your package manager.".into())
+    }
+}
+
+#[tauri::command]
+fn reprobe_codecs() -> HardwareProbeReport {
+    refresh_system_codecs()
 }
 
 #[tauri::command]
@@ -617,6 +661,8 @@ fn main() {
             get_device_info,
             get_discovered_peers,
             configure_signaling_server,
+            install_ffmpeg_winget,
+            reprobe_codecs,
             start_host,
             stop_host,
             respond_connection_request,

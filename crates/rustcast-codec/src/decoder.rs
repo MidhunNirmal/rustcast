@@ -85,7 +85,7 @@ impl VideoDecoder {
             "pipe:1",
         ].into_iter().map(String::from));
 
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(crate::probe::resolve_ffmpeg_binary());
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;

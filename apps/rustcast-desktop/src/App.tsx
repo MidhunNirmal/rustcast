@@ -522,6 +522,59 @@ export default function App() {
               </div>
             </div>
 
+            {deviceInfo && !deviceInfo.hardware_probe.ffmpeg_available && (
+              <div
+                className="card row"
+                style={{
+                  borderColor: "rgba(245, 158, 11, 0.55)",
+                  justifyContent: "space-between",
+                }}
+              >
+                <div>
+                  <strong>Video Codec Engine (FFmpeg) Not Found</strong>
+                  <p className="metric-label">
+                    Install FFmpeg once (or place <code>ffmpeg.exe</code> next to{" "}
+                    <code>rustcast-desktop.exe</code>) to enable H.265, H.264, and AV1 streaming.
+                  </p>
+                </div>
+                <div className="row">
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      if (!isTauri()) return;
+                      setStatusMessage("Installing FFmpeg via WinGet (may take 30-60s)...");
+                      try {
+                        const probe = await invoke<DeviceInfoPayload["hardware_probe"]>(
+                          "install_ffmpeg_winget",
+                        );
+                        setDeviceInfo((prev) => (prev ? { ...prev, hardware_probe: probe } : prev));
+                        setStatusMessage(
+                          probe.ffmpeg_available
+                            ? "FFmpeg installed and codecs verified!"
+                            : "Install finished; click Re-Scan Codecs if needed.",
+                        );
+                      } catch (e) {
+                        setStatusMessage(String(e));
+                      }
+                    }}
+                  >
+                    Install FFmpeg (1-Click)
+                  </button>
+                  <button
+                    className="btn"
+                    onClick={async () => {
+                      if (!isTauri()) return;
+                      const probe = await invoke<DeviceInfoPayload["hardware_probe"]>("reprobe_codecs");
+                      setDeviceInfo((prev) => (prev ? { ...prev, hardware_probe: probe } : prev));
+                      setStatusMessage("Hardware and software codecs re-probed.");
+                    }}
+                  >
+                    Re-Scan Codecs
+                  </button>
+                </div>
+              </div>
+            )}
+
             <div className="grid-2">
               <div className="card">
                 <div className="card-title">

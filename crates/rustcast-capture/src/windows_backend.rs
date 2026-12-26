@@ -27,6 +27,9 @@ use windows::Win32::Graphics::Gdi::{
     BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, HBITMAP, HDC,
     HGDIOBJ, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    DrawIconEx, GetCursorInfo, GetIconInfo, CURSORINFO, CURSOR_SHOWING, DI_NORMAL, ICONINFO,
+};
 
 use crate::{
     monotonic_now_us, CaptureConfig, CaptureError, CaptureOutcome, CapturedFrame, DirtyRect,
@@ -371,6 +374,16 @@ impl ScreenCapturer for DxgiCapturer {
             self.context.Unmap(&self.staging, 0);
             let _ = self.duplication.ReleaseFrame();
 
+            // Composite the live Windows OS hardware cursor (arrow, I-beam, hand, resize, etc.)
+            // directly onto the captured BGRA frame so the remote viewer always sees exact cursor shapes.
+            composite_os_cursor_bgra(
+                &mut pixels,
+                self.monitor.width,
+                self.monitor.height,
+                self.monitor.origin_x,
+                self.monitor.origin_y,
+            );
+
             // Verify actual visual delta if hardware metadata was empty or skip_unchanged is enabled.
             let analysis = self
                 .dirty_detector
@@ -527,10 +540,18 @@ impl ScreenCapturer for GdiCapturer {
             let stride = (self.monitor.width * 4) as usize;
             let total_bytes = stride * self.monitor.height as usize;
             let slice = std::slice::from_raw_parts(self.bits_ptr as *const u8, total_bytes);
+            let mut pixels = slice.to_vec();
+            composite_os_cursor_bgra(
+                &mut pixels,
+                self.monitor.width,
+                self.monitor.height,
+                self.monitor.origin_x,
+                self.monitor.origin_y,
+            );
 
             let analysis = self
                 .dirty_detector
-                .detect(self.monitor.width, self.monitor.height, stride, slice);
+                .detect(self.monitor.width, self.monitor.height, stride, &pixels);
             let elapsed = start.elapsed();
 
             if self.config.skip_unchanged
@@ -549,7 +570,7 @@ impl ScreenCapturer for GdiCapturer {
                 height: self.monitor.height,
                 stride,
                 format: PixelFormat::Bgra8,
-                data: Arc::new(slice.to_vec()),
+                data: Arc::new(pixels),
                 dirty_rects: analysis.dirty_rects,
                 dirty_ratio: analysis.dirty_ratio,
                 capture_timestamp_us: monotonic_now_us(),
@@ -558,4 +579,133 @@ impl ScreenCapturer for GdiCapturer {
             }))
         }
     }
+}
+
+/// Composite the real Windows OS hardware cursor (arrow, text I-beam, resize, hand pointer)
+/// onto a captured BGRA32 frame buffer using `GetCursorInfo` + `DrawIconEx`.
+unsafe fn composite_os_cursor_bgra(
+    bgra: &mut [u8],
+    frame_w: u32,
+    frame_h: u32,
+    origin_x: i32,
+    origin_y: i32,
+) {
+    let mut ci = CURSORINFO {
+        cbSize: size_of::<CURSORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetCursorInfo(&mut ci).is_err() || (ci.flags.0 & CURSOR_SHOWING.0) == 0 {
+        return;
+    }
+
+    let mut hot_x = 0i32;
+    let mut hot_y = 0i32;
+    let mut icon_info = ICONINFO::default();
+    if GetIconInfo(ci.hCursor, &mut icon_info).is_ok() {
+        hot_x = icon_info.xHotspot as i32;
+        hot_y = icon_info.yHotspot as i32;
+        if !icon_info.hbmMask.is_invalid() {
+            let _ = DeleteObject(icon_info.hbmMask);
+        }
+        if !icon_info.hbmColor.is_invalid() {
+            let _ = DeleteObject(icon_info.hbmColor);
+        }
+    }
+
+    let cx = ci.ptScreenPos.x - origin_x - hot_x;
+    let cy = ci.ptScreenPos.y - origin_y - hot_y;
+    const CUR_SIZE: i32 = 32;
+    if cx >= frame_w as i32 || cy >= frame_h as i32 || cx + CUR_SIZE <= 0 || cy + CUR_SIZE <= 0 {
+        return;
+    }
+
+    let screen_dc = GetDC(None);
+    if screen_dc.is_invalid() {
+        return;
+    }
+    let mem_dc = CreateCompatibleDC(screen_dc);
+    if mem_dc.is_invalid() {
+        ReleaseDC(None, screen_dc);
+        return;
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: CUR_SIZE,
+            biHeight: -CUR_SIZE,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    if let Ok(bmp) = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        let old = SelectObject(mem_dc, bmp);
+        let patch_bytes = (CUR_SIZE * CUR_SIZE * 4) as usize;
+        let patch = std::slice::from_raw_parts_mut(bits as *mut u8, patch_bytes);
+
+        // Copy background pixels from the captured frame into the 32x32 scratch DIB so
+        // XOR/monochrome cursors (like the text I-beam!) blend accurately via DrawIconEx.
+        for py in 0..CUR_SIZE {
+            let fy = cy + py;
+            if fy < 0 || fy >= frame_h as i32 {
+                continue;
+            }
+            for px in 0..CUR_SIZE {
+                let fx = cx + px;
+                if fx < 0 || fx >= frame_w as i32 {
+                    continue;
+                }
+                let src_off = ((fy as u32 * frame_w + fx as u32) * 4) as usize;
+                let dst_off = ((py * CUR_SIZE + px) * 4) as usize;
+                if src_off + 4 <= bgra.len() {
+                    patch[dst_off..dst_off + 4].copy_from_slice(&bgra[src_off..src_off + 4]);
+                }
+            }
+        }
+
+        if DrawIconEx(
+            mem_dc,
+            0,
+            0,
+            ci.hCursor,
+            CUR_SIZE,
+            CUR_SIZE,
+            0,
+            None,
+            DI_NORMAL,
+        )
+        .is_ok()
+        {
+            for py in 0..CUR_SIZE {
+                let fy = cy + py;
+                if fy < 0 || fy >= frame_h as i32 {
+                    continue;
+                }
+                for px in 0..CUR_SIZE {
+                    let fx = cx + px;
+                    if fx < 0 || fx >= frame_w as i32 {
+                        continue;
+                    }
+                    let src_off = ((py * CUR_SIZE + px) * 4) as usize;
+                    let dst_off = ((fy as u32 * frame_w + fx as u32) * 4) as usize;
+                    if dst_off + 4 <= bgra.len() {
+                        bgra[dst_off] = patch[src_off];
+                        bgra[dst_off + 1] = patch[src_off + 1];
+                        bgra[dst_off + 2] = patch[src_off + 2];
+                        bgra[dst_off + 3] = 255;
+                    }
+                }
+            }
+        }
+
+        SelectObject(mem_dc, old);
+        let _ = DeleteObject(bmp);
+    }
+
+    let _ = DeleteDC(mem_dc);
+    ReleaseDC(None, screen_dc);
 }

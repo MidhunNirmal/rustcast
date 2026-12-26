@@ -15,7 +15,7 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use rustcast_protocol::{HardwareAccel, QualityPreset, VideoCodec};
 
 use crate::access_unit::{AccessUnit, AnnexBAccessUnitSplitter, IvfFrameSplitter};
-use crate::probe::probe_system_codecs;
+use crate::probe::{probe_system_codecs, resolve_ffmpeg_binary};
 use crate::{CodecError, EncodedPacket};
 
 #[derive(Debug, Clone)]
@@ -93,7 +93,7 @@ impl VideoEncoder {
         })?;
 
         let args = build_encoder_args(&config, &chosen.ffmpeg_name, chosen.accel);
-        let mut cmd = Command::new("ffmpeg");
+        let mut cmd = Command::new(resolve_ffmpeg_binary());
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
