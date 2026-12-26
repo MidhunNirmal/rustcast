@@ -1,0 +1,14 @@
+/target
+**/*.rs.bk
+Cargo.lock
+apps/rustcast-desktop/node_modules
+apps/rustcast-desktop/dist
+apps/rustcast-desktop/src-tauri/target
+apps/rustcast-desktop/src-tauri/gen
+*.mp4
+*.h264
+*.h265
+*.ivf
+*.log
+.env
+.DS_Store

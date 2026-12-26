@@ -1,0 +1,80 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rustcast-protocol",
+    "crates/rustcast-crypto",
+    "crates/rustcast-telemetry",
+    "crates/rustcast-capture",
+    "crates/rustcast-codec",
+    "crates/rustcast-transport",
+    "crates/rustcast-input",
+    "crates/rustcast-core",
+    "crates/rustcast-server",
+    "crates/rustcast-bench",
+    "apps/rustcast-desktop/src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Async & Concurrency
+tokio = { version = "1.42", features = ["full"] }
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+
+# Serialization & Buffers
+bytes = "1.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+bincode = "1.3"
+crc32fast = "1.4"
+
+# Networking & QUIC
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rcgen = "0.13"
+socket2 = "0.5"
+
+# Cryptography
+chacha20poly1305 = "0.10"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+ed25519-dalek = { version = "2.1", features = ["rand_core"] }
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+zeroize = { version = "1.8", features = ["derive"] }
+hex = "0.4"
+base64 = "0.22"
+
+# Telemetry, Logging & Error Handling
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+thiserror = "2.0"
+anyhow = "1.0"
+sysinfo = "0.33"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+clap = { version = "4.5", features = ["derive"] }
+
+# Internal workspace crates
+rustcast-protocol = { path = "crates/rustcast-protocol" }
+rustcast-crypto = { path = "crates/rustcast-crypto" }
+rustcast-telemetry = { path = "crates/rustcast-telemetry" }
+rustcast-capture = { path = "crates/rustcast-capture" }
+rustcast-codec = { path = "crates/rustcast-codec" }
+rustcast-transport = { path = "crates/rustcast-transport" }
+rustcast-input = { path = "crates/rustcast-input" }
+rustcast-core = { path = "crates/rustcast-core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = false
+
+[patch.crates-io]
+webview2-com-sys = { path = "patches/webview2-com-sys" }

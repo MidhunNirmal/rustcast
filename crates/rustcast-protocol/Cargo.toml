@@ -1,0 +1,12 @@
+[package]
+name = "rustcast-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+serde.workspace = true
+bincode.workspace = true
+thiserror.workspace = true
+crc32fast.workspace = true

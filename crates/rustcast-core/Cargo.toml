@@ -1,0 +1,24 @@
+[package]
+name = "rustcast-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rustcast-protocol.workspace = true
+rustcast-crypto.workspace = true
+rustcast-telemetry.workspace = true
+rustcast-capture.workspace = true
+rustcast-codec.workspace = true
+rustcast-transport.workspace = true
+rustcast-input.workspace = true
+quinn.workspace = true
+tokio.workspace = true
+bytes.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+uuid.workspace = true
