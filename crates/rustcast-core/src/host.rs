@@ -33,7 +33,7 @@ use tokio::sync::{mpsc, oneshot};
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::{CoreError, PendingConnectionRequest};
+use crate::{CoreError, PendingConnectionRequest, ReceivedFileNotice};
 
 #[derive(Clone)]
 pub struct HostConfig {
@@ -52,7 +52,7 @@ impl Default for HostConfig {
             stream_config: StreamConfig::default(),
             unattended_policy: UnattendedAccessPolicy::disabled(),
             auto_approve_local_loopback: false,
-            download_dir: crate::default_data_dir().join("Downloads"),
+            download_dir: crate::default_downloads_dir(),
             adaptive_thresholds: AdaptiveThresholds::default(),
         }
     }
@@ -62,6 +62,7 @@ pub struct HostHandle {
     pub bound_addr: SocketAddr,
     stop_flag: Arc<AtomicBool>,
     pub pending_rx: mpsc::Receiver<PendingConnectionRequest>,
+    pub file_rx: mpsc::Receiver<ReceivedFileNotice>,
     pub telemetry: Arc<PerformanceMonitor>,
     pub audit: Arc<AuditLogger>,
 }
@@ -88,6 +89,7 @@ impl HostServer {
             .map_err(|e| rustcast_transport::TransportError::Io(e))?;
         let stop_flag = Arc::new(AtomicBool::new(false));
         let (pending_tx, pending_rx) = mpsc::channel::<PendingConnectionRequest>(8);
+        let (file_tx, file_rx) = mpsc::channel::<ReceivedFileNotice>(32);
         let rate_limiter = Arc::new(RateLimiter::new(5.0, 0.5));
 
         info!(
@@ -125,6 +127,7 @@ impl HostServer {
                 let id = identity.clone();
                 let cfg = config.clone();
                 let ptx = pending_tx.clone();
+                let ftx = file_tx.clone();
                 let tel = tel_clone.clone();
                 let aud = audit_clone.clone();
                 let stop_session = stop_clone.clone();
@@ -137,6 +140,7 @@ impl HostServer {
                                 id,
                                 cfg,
                                 ptx,
+                                ftx,
                                 tel,
                                 aud,
                                 stop_session,
@@ -157,6 +161,7 @@ impl HostServer {
             bound_addr,
             stop_flag,
             pending_rx,
+            file_rx,
             telemetry,
             audit,
         })
@@ -168,6 +173,7 @@ async fn handle_host_session(
     identity: Arc<DeviceIdentity>,
     config: HostConfig,
     pending_tx: mpsc::Sender<PendingConnectionRequest>,
+    file_tx: mpsc::Sender<ReceivedFileNotice>,
     telemetry: Arc<PerformanceMonitor>,
     audit: Arc<AuditLogger>,
     stop_flag: Arc<AtomicBool>,
@@ -423,7 +429,9 @@ async fn handle_host_session(
     let tel_ctrl = telemetry.clone();
     let standby_slot_ctrl = standby_request_tx_slot.clone();
     let clipboard_mgr = Arc::new(ClipboardSyncManager::new());
-    let file_mgr = Arc::new(FileTransferManager::new(config.download_dir.clone()));
+    let dl_dir_ctrl = config.download_dir.clone();
+    let file_mgr = Arc::new(FileTransferManager::new(dl_dir_ctrl.clone()));
+    let file_tx_ctrl = file_tx.clone();
 
     tokio::spawn(async move {
         while alive_ctrl.load(Ordering::Relaxed) {
@@ -533,7 +541,22 @@ async fn handle_host_session(
                     let _ = file_mgr.write_chunk(&chunk);
                 }
                 ControlMessage::FileComplete { transfer_id, .. } => {
-                    let _ = file_mgr.finalize(transfer_id);
+                    if let Ok(prog) = file_mgr.finalize(transfer_id) {
+                        let saved_path = dl_dir_ctrl.join(&prog.file_name).display().to_string();
+                        info!(
+                            file = %prog.file_name,
+                            bytes = prog.bytes_transferred,
+                            path = %saved_path,
+                            "Received SHA-256 verified file"
+                        );
+                        let _ = file_tx_ctrl.try_send(ReceivedFileNotice {
+                            transfer_id: prog.transfer_id,
+                            file_name: prog.file_name,
+                            total_size: prog.total_size,
+                            saved_path,
+                            verified: prog.verified,
+                        });
+                    }
                 }
                 ControlMessage::Disconnect { .. } => {
                     alive_ctrl.store(false, Ordering::Relaxed);

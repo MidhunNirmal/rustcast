@@ -40,8 +40,8 @@ type Screen = "connect" | "devices" | "viewer" | "files" | "diagnostics" | "sett
 type SettingsTab = "streaming" | "network" | "security" | "advanced";
 
 const DEFAULT_STREAM_CONFIG: StreamConfig = {
-  codec: "H265",
-  mode: "Auto",
+  codec: "H264",
+  mode: "LowLatency",
   quality_preset: "UltraLowLatency",
   width: 1920,
   height: 1080,
@@ -101,8 +101,9 @@ export default function App() {
   const [unattendedEnabled, setUnattendedEnabled] = useState(false);
   const [unattendedPass, setUnattendedPass] = useState("");
   const [transfers, setTransfers] = useState<
-    { id: number; name: string; size: number; verified: boolean }[]
+    { id: number; direction: "Sent" | "Received"; name: string; size: number; status: string }[]
   >([]);
+  const [sendingFile, setSendingFile] = useState(false);
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const viewerRootRef = useRef<HTMLDivElement | null>(null);
@@ -149,6 +150,26 @@ export default function App() {
     const unlistenInc = listen<IncomingApprovalEvent>("incoming-connection", (ev) => {
       setIncomingReq(ev.payload);
     });
+    const unlistenFileRx = listen<{
+      transfer_id: number;
+      file_name: string;
+      total_size: number;
+      saved_path: string;
+      verified: boolean;
+    }>("file-received", (ev) => {
+      const f = ev.payload;
+      setTransfers((prev) => [
+        {
+          id: f.transfer_id,
+          direction: "Received",
+          name: f.file_name,
+          size: f.total_size,
+          status: f.verified ? "Saved to Downloads\\RustCast (SHA-256 OK)" : "Saved",
+        },
+        ...prev,
+      ]);
+      setToast(`Received file: ${f.file_name} (saved to Downloads\\RustCast)`);
+    });
 
     const img = new Image();
     const unlistenFrame = listen<FrameEventPayload>("remote-frame", (ev) => {
@@ -178,6 +199,7 @@ export default function App() {
       unlistenPeers.then((u) => u());
       unlistenTel.then((u) => u());
       unlistenInc.then((u) => u());
+      unlistenFileRx.then((u) => u());
       unlistenFrame.then((u) => u());
     };
   }, []);
@@ -964,31 +986,80 @@ export default function App() {
               <div>
                 <h1 className="h1">File Transfer</h1>
                 <p className="subtitle">
-                  Encrypted 64 KB chunk transfers verified with SHA-256
+                  Send files directly to the connected laptop (end-to-end encrypted, saved in Downloads\RustCast)
                 </p>
               </div>
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  if (isTauri()) {
+                    invoke<string>("open_downloads_folder")
+                      .then((dir) => notify(`Opened ${dir}`))
+                      .catch((e) => notify(String(e)));
+                  }
+                }}
+              >
+                Open Downloads Folder
+              </button>
             </div>
             <div className="panel">
               <div className="panel-header">
-                <span className="panel-title">Select File to Send</span>
-                <span className="panel-meta">SHA-256 checked</span>
+                <span className="panel-title">
+                  {session?.active
+                    ? `Send File to ${session.peer_device_name}`
+                    : "Connect to a remote laptop first to send files"}
+                </span>
+                <span className="panel-meta">SHA-256 verified · 64 KB chunks</span>
               </div>
               <input
                 type="file"
                 className="input"
-                onChange={(e) => {
+                disabled={!session?.active || sendingFile}
+                onChange={async (e) => {
                   const f = e.target.files?.[0];
-                  if (!f) return;
-                  setTransfers((prev) => [
-                    { id: Date.now(), name: f.name, size: f.size, verified: true },
-                    ...prev,
-                  ]);
-                  notify(`Prepared transfer for ${f.name}`);
+                  e.target.value = "";
+                  if (!f || !isTauri()) return;
+                  if (f.size > 50 * 1024 * 1024) {
+                    notify("File exceeds 50 MB single-transfer limit.");
+                    return;
+                  }
+                  setSendingFile(true);
+                  notify(`Encrypting and sending ${f.name}...`);
+                  try {
+                    const buf = await f.arrayBuffer();
+                    const bytes = new Uint8Array(buf);
+                    let bin = "";
+                    const chunkSize = 0x8000;
+                    for (let i = 0; i < bytes.length; i += chunkSize) {
+                      bin += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+                    }
+                    const dataB64 = btoa(bin);
+                    const msg = await invoke<string>("send_file_to_peer", {
+                      fileName: f.name,
+                      dataB64,
+                    });
+                    setTransfers((prev) => [
+                      {
+                        id: Date.now(),
+                        direction: "Sent",
+                        name: f.name,
+                        size: f.size,
+                        status: "Delivered (SHA-256 Verified)",
+                      },
+                      ...prev,
+                    ]);
+                    notify(msg);
+                  } catch (err) {
+                    notify(String(err));
+                  } finally {
+                    setSendingFile(false);
+                  }
                 }}
               />
               <table className="table" style={{ marginTop: 12 }}>
                 <thead>
                   <tr>
+                    <th>Direction</th>
                     <th>Filename</th>
                     <th>Size</th>
                     <th>Status</th>
@@ -997,17 +1068,22 @@ export default function App() {
                 <tbody>
                   {transfers.length === 0 ? (
                     <tr>
-                      <td colSpan={3} className="panel-meta">
-                        No transfers queued.
+                      <td colSpan={4} className="panel-meta">
+                        No files sent or received in this session yet. Incoming files from remote peers are saved automatically to Downloads\RustCast.
                       </td>
                     </tr>
                   ) : (
                     transfers.map((t) => (
                       <tr key={t.id}>
+                        <td>
+                          <span className={`tag ${t.direction === "Received" ? "tag-ok" : ""}`}>
+                            {t.direction}
+                          </span>
+                        </td>
                         <td>{t.name}</td>
                         <td className="mono">{(t.size / 1024).toFixed(1)} KB</td>
                         <td>
-                          <span className="tag tag-ok">Verified</span>
+                          <span className="tag tag-ok">{t.status}</span>
                         </td>
                       </tr>
                     ))

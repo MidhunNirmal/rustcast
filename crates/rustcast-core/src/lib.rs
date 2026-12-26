@@ -88,11 +88,31 @@ pub struct SessionStatus {
     pub config: StreamConfig,
 }
 
+/// Notification emitted when the host finishes receiving and SHA-256 verifying a file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReceivedFileNotice {
+    pub transfer_id: u64,
+    pub file_name: String,
+    pub total_size: u64,
+    pub saved_path: String,
+    pub verified: bool,
+}
+
 /// Helper for default application data directory.
 pub fn default_data_dir() -> PathBuf {
     std::env::var_os("APPDATA")
         .or_else(|| std::env::var_os("HOME"))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+        .join("RustCast")
+}
+
+/// Default visible Downloads folder for received remote files (`Downloads/RustCast`).
+pub fn default_downloads_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir)
+        .join("Downloads")
         .join("RustCast")
 }

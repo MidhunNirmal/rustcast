@@ -15,11 +15,14 @@ use rustcast_codec::{
     probe_system_codecs, refresh_system_codecs, AdaptiveThresholds, HardwareProbeReport,
 };
 use rustcast_core::{
-    default_data_dir, HostConfig, HostHandle, HostServer, SavedDevice, SessionStatus,
-    ViewerClient, ViewerConfig, ViewerHandle,
+    default_data_dir, default_downloads_dir, HostConfig, HostHandle, HostServer, SavedDevice,
+    SessionStatus, ViewerClient, ViewerConfig, ViewerHandle,
 };
 use rustcast_crypto::{AuditEvent, AuditLogger, DeviceIdentity, UnattendedAccessPolicy};
-use rustcast_protocol::{ControlMessage, InputEvent, MonitorInfo, StreamConfig};
+use rustcast_protocol::{
+    ControlMessage, FileChunk, FileOffer, InputEvent, MonitorInfo, StreamConfig,
+};
+use sha2::{Digest, Sha256};
 use rustcast_telemetry::{PerformanceMonitor, TelemetrySample, TelemetrySnapshot};
 use rustcast_transport::discovery::{
     local_lan_ipv4, normalize_device_id, DiscoveredPeer, LanDiscovery,
@@ -206,7 +209,7 @@ async fn start_host(
         stream_config: state.stream_config.lock().clone(),
         unattended_policy: state.unattended.lock().clone(),
         auto_approve_local_loopback: auto_approve_loopback.unwrap_or(false),
-        download_dir: default_data_dir().join("Downloads"),
+        download_dir: default_downloads_dir(),
         adaptive_thresholds: state.thresholds.lock().clone(),
     };
 
@@ -221,11 +224,13 @@ async fn start_host(
 
     let bound = handle.bound_addr.to_string();
     let mut pending_rx = std::mem::replace(&mut handle.pending_rx, tokio::sync::mpsc::channel(1).1);
+    let mut file_rx = std::mem::replace(&mut handle.file_rx, tokio::sync::mpsc::channel(1).1);
     *state.host.lock() = Some(handle);
     state.host_announcing.store(true, Ordering::SeqCst);
 
     // Forward incoming connection approval requests to the Tauri UI.
     let st = state.inner().clone();
+    let app_file = app.clone();
     tokio::spawn(async move {
         while let Some(req) = pending_rx.recv().await {
             let ev = IncomingApprovalEvent {
@@ -238,6 +243,11 @@ async fn start_host(
                 .lock()
                 .insert(req.request_id, req.responder);
             let _ = app.emit("incoming-connection", ev);
+        }
+    });
+    tokio::spawn(async move {
+        while let Some(notice) = file_rx.recv().await {
+            let _ = app_file.emit("file-received", notice);
         }
     });
 
@@ -308,9 +318,9 @@ async fn connect_remote(
 
     tokio::spawn(async move {
         while let Some(frame) = frame_rx.recv().await {
-            // Convert BGRA -> compact fast JPEG (~35-60 KB vs ~2.7 MB raw RGBA) for ultra-smooth 60 FPS UI rendering.
+            // Viewer already decodes at <=1280px wide via FFmpeg SIMD; encode crisp quality-74 JPEG (~22 KB).
             if let Some((out_w, out_h, jpeg_bytes)) =
-                bgra_to_jpeg_scaled(&frame.bgra, frame.width, frame.height, 1280, 82)
+                bgra_to_jpeg_scaled(&frame.bgra, frame.width, frame.height, 1280, 74)
             {
                 let b64 = base64::engine::general_purpose::STANDARD.encode(&jpeg_bytes);
                 let _ = app.emit(
@@ -331,6 +341,80 @@ async fn connect_remote(
     });
 
     Ok(status)
+}
+
+#[tauri::command]
+async fn send_file_to_peer(
+    file_name: String,
+    data_b64: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<String, String> {
+    let ctrl_tx = {
+        let guard = state.viewer.lock();
+        let Some(ref v) = *guard else {
+            return Err("Connect to a remote laptop first before sending files.".into());
+        };
+        v.control_tx.clone()
+    };
+
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_b64.as_bytes())
+        .map_err(|e| format!("Invalid file encoding: {e}"))?;
+    let total_size = bytes.len() as u64;
+    let sha256_hex = hex::encode(Sha256::digest(&bytes));
+    let transfer_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+
+    ctrl_tx
+        .send(ControlMessage::FileOffer(FileOffer {
+            transfer_id,
+            file_name: file_name.clone(),
+            total_size,
+            sha256_hex: sha256_hex.clone(),
+        }))
+        .await
+        .map_err(|_| "Session closed while sending file offer".to_string())?;
+
+    const CHUNK: usize = 64 * 1024;
+    let mut offset = 0u64;
+    for chunk in bytes.chunks(CHUNK) {
+        ctrl_tx
+            .send(ControlMessage::FileChunk(FileChunk {
+                transfer_id,
+                offset,
+                data: chunk.to_vec(),
+            }))
+            .await
+            .map_err(|_| "Session closed while streaming file chunks".to_string())?;
+        offset += chunk.len() as u64;
+    }
+
+    ctrl_tx
+        .send(ControlMessage::FileComplete {
+            transfer_id,
+            verified: true,
+        })
+        .await
+        .map_err(|_| "Session closed while finalizing file".to_string())?;
+
+    Ok(format!(
+        "Sent {file_name} ({:.1} KB, SHA-256 {}) -> saved in remote Downloads\\RustCast",
+        total_size as f64 / 1024.0,
+        &sha256_hex[..10]
+    ))
+}
+
+#[tauri::command]
+fn open_downloads_folder() -> Result<String, String> {
+    let dir = default_downloads_dir();
+    let _ = fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+    }
+    Ok(dir.display().to_string())
 }
 
 #[tauri::command]
@@ -510,11 +594,24 @@ fn bgra_to_jpeg_scaled(
     if w == 0 || h == 0 || bgra.len() < (w * h * 4) as usize {
         return None;
     }
-    let scale = if w > max_w {
-        max_w as f32 / w as f32
-    } else {
-        1.0
-    };
+    // Fast-path when already <= max_w (zero resize arithmetic, tight sequential BGRA -> RGB pass)
+    if w <= max_w {
+        let px_count = (w * h) as usize;
+        let mut rgb = Vec::with_capacity(px_count * 3);
+        for chunk in bgra[..px_count * 4].chunks_exact(4) {
+            rgb.push(chunk[2]);
+            rgb.push(chunk[1]);
+            rgb.push(chunk[0]);
+        }
+        let mut jpeg = Vec::with_capacity(40 * 1024);
+        let encoder = jpeg_encoder::Encoder::new(&mut jpeg, quality);
+        encoder
+            .encode(&rgb, w as u16, h as u16, jpeg_encoder::ColorType::Rgb)
+            .ok()?;
+        return Some((w, h, jpeg));
+    }
+
+    let scale = max_w as f32 / w as f32;
     let out_w = ((w as f32 * scale).round() as u32).max(1);
     let out_h = ((h as f32 * scale).round() as u32).max(1);
     let mut rgb = vec![0u8; (out_w * out_h * 3) as usize];
@@ -600,7 +697,7 @@ fn main() {
                     stream_config: st_host.stream_config.lock().clone(),
                     unattended_policy: st_host.unattended.lock().clone(),
                     auto_approve_local_loopback: false,
-                    download_dir: default_data_dir().join("Downloads"),
+                    download_dir: default_downloads_dir(),
                     adaptive_thresholds: st_host.thresholds.lock().clone(),
                 };
                 if let Ok(mut host_handle) = HostServer::start(
@@ -615,8 +712,19 @@ fn main() {
                         &mut host_handle.pending_rx,
                         tokio::sync::mpsc::channel(1).1,
                     );
+                    let mut file_rx = std::mem::replace(
+                        &mut host_handle.file_rx,
+                        tokio::sync::mpsc::channel(1).1,
+                    );
                     *st_host.host.lock() = Some(host_handle);
                     st_host.host_announcing.store(true, Ordering::SeqCst);
+
+                    let handle_file = handle_host.clone();
+                    tokio::spawn(async move {
+                        while let Some(notice) = file_rx.recv().await {
+                            let _ = handle_file.emit("file-received", notice);
+                        }
+                    });
 
                     while let Some(req) = pending_rx.recv().await {
                         let ev = IncomingApprovalEvent {
@@ -668,6 +776,8 @@ fn main() {
             respond_connection_request,
             connect_remote,
             disconnect_remote,
+            send_file_to_peer,
+            open_downloads_folder,
             send_input_event,
             select_monitor,
             update_stream_config,

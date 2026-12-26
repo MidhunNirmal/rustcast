@@ -388,8 +388,8 @@ pub struct StreamConfig {
 impl Default for StreamConfig {
     fn default() -> Self {
         Self {
-            codec: VideoCodec::H265,
-            mode: AdaptiveMode::Auto,
+            codec: VideoCodec::H264,
+            mode: AdaptiveMode::LowLatency,
             quality_preset: QualityPreset::UltraLowLatency,
             width: 1920,
             height: 1080,

@@ -456,7 +456,8 @@ pub fn build_encoder_args(
             args.extend([
                 "-preset", "ultrafast",
                 "-tune", "zerolatency",
-                "-x264-params", "repeat-headers=1:sliced-threads=1",
+                "-threads", "6",
+                "-x264-params", "repeat-headers=1:sliced-threads=1:rc-lookahead=0:sync-lookahead=0:bframes=0",
             ].into_iter().map(String::from));
         }
 

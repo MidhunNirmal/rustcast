@@ -17,6 +17,7 @@ use tokio::net::UdpSocket;
 use tracing::{info, warn};
 
 pub const LAN_DISCOVERY_PORT: u16 = 21119;
+pub const LAN_MULTICAST_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 99);
 const BEACON_MAGIC: &[u8] = b"RCLAN1:";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,8 +200,12 @@ pub fn local_lan_ipv4() -> Option<Ipv4Addr> {
 }
 
 fn collect_broadcast_targets(port: u16) -> Vec<SocketAddr> {
-    let mut targets = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port)];
-    // Also send directed /24 subnet broadcast (more reliable across some Windows Wi-Fi drivers).
+    let mut targets = vec![
+        // Multicast group (works on Wi-Fi routers that filter limited 255.255.255.255 broadcasts)
+        SocketAddr::new(IpAddr::V4(LAN_MULTICAST_ADDR), port),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), port),
+    ];
+    // Also send directed /24 subnet broadcast (reliable across Windows Wi-Fi adapters).
     if let Some(local_ip) = local_lan_ipv4() {
         let octets = local_ip.octets();
         let subnet_bcast = Ipv4Addr::new(octets[0], octets[1], octets[2], 255);
@@ -215,6 +220,11 @@ fn bind_reusable_udp(port: u16) -> std::io::Result<UdpSocket> {
     socket.set_broadcast(true)?;
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
     socket.bind(&addr.into())?;
+    // Join Wi-Fi multicast discovery group on both default interface and active LAN IP.
+    let _ = socket.join_multicast_v4(&LAN_MULTICAST_ADDR, &Ipv4Addr::UNSPECIFIED);
+    if let Some(lan_ip) = local_lan_ipv4() {
+        let _ = socket.join_multicast_v4(&LAN_MULTICAST_ADDR, &lan_ip);
+    }
     socket.set_nonblocking(true)?;
     let std_sock: StdUdpSocket = socket.into();
     UdpSocket::from_std(std_sock)
